@@ -2,6 +2,9 @@ export type Locale = 'de' | 'en'
 
 const dict = {
   de: {
+    email: 'E-Mail-Adresse', emailHint: 'Dorthin gehen Rechnung und Zugang. Ein Passwort brauchst du nicht.', emailInvalid: 'Bitte gib eine gültige E-Mail-Adresse ein.', toPayment: 'Weiter zur Zahlung', haveAccount: 'Du hast schon ein Konto?', tooMany: 'Zu viele Versuche. Bitte warte ein paar Minuten.',
+    acceptBefore: 'Ich akzeptiere die ', terms: 'AGB', acceptBetween: ' und habe die ', privacy: 'Datenschutzerklärung', acceptAfter: ' gelesen.', subscriptionLogin: 'Für ein Abo brauchst du ein Konto. Bitte melde dich an, dein Warenkorb bleibt erhalten.',
+    guestAccess: 'Deine Bestellung und deine Inhalte findest du, wenn du dich mit deiner E-Mail-Adresse anmeldest. Du bekommst dafür einen Code.',
     cartFailed: 'Der Warenkorb konnte nicht aktualisiert werden. Bitte versuche es erneut.',
     login: 'Anmelden', cart: 'Warenkorb', cartEmpty: 'Dein Warenkorb ist leer.', remove: 'Entfernen', checkout: 'Zur Kasse', addToCart: 'In den Warenkorb', moreInfo: 'Mehr Infos',
     shippingFailed: 'Versand konnte nicht berechnet werden.', checkoutFailed: 'Die Kasse konnte nicht gestartet werden.', total: 'Zwischensumme', vatIncluded: 'inkl. MwSt.', monthly: 'pro Monat', everyN: (n: number, u: string) => `alle ${n} ${u}`,
@@ -17,6 +20,9 @@ const dict = {
     olderOrders: 'Ältere Bestellungen', newerOrders: 'Neuere Bestellungen', pagination: 'Seitennavigation', recentOrders: 'Letzte Bestellungen', noRecentOrders: 'Du hast noch keine Bestellung aufgegeben.', allOrders: 'Alle Bestellungen', billingPortalRegion: 'Abrechnungsportal', ordersListLabel: 'Deine Bestellungen',
   },
   en: {
+    email: 'Email address', emailHint: 'Invoice and access go there. No password needed.', emailInvalid: 'Please enter a valid email address.', toPayment: 'Continue to payment', haveAccount: 'Already have an account?', tooMany: 'Too many attempts. Please wait a few minutes.',
+    acceptBefore: 'I accept the ', terms: 'terms', acceptBetween: ' and have read the ', privacy: 'privacy policy', acceptAfter: '.', subscriptionLogin: 'A subscription needs an account. Please log in, your cart is kept.',
+    guestAccess: 'Sign in with your email address to see your order and your content. We will send you a code.',
     cartFailed: 'The cart could not be updated. Please try again.',
     login: 'Log in', cart: 'Cart', cartEmpty: 'Your cart is empty.', remove: 'Remove', checkout: 'Checkout', addToCart: 'Add to cart', moreInfo: 'More info',
     shippingFailed: 'Shipping could not be calculated.', checkoutFailed: 'Checkout could not be started.', total: 'Subtotal', vatIncluded: 'incl. VAT', monthly: 'per month', everyN: (n: number, u: string) => `every ${n} ${u}`,

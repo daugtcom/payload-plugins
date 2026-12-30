@@ -80,6 +80,13 @@ export function productFields(o: { accessTargets: CollectionSlug[]; shippingSize
 
   return [
     {
+      // not a draft: the product stays published, so buyers can still read it in their orders
+      name: 'archived',
+      type: 'checkbox',
+      defaultValue: false,
+      admin: { position: 'sidebar', description: 'No longer for sale: hidden in the shop and cannot be bought. Existing buyers keep their access and subscriptions.' },
+    },
+    {
       name: 'commerce',
       type: 'group',
       label: 'Shop settings',

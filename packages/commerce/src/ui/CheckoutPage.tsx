@@ -2,7 +2,7 @@
 
 import { loadStripe } from '@stripe/stripe-js'
 import { CheckoutForm, CheckoutFormProvider, useCheckoutForm } from '@stripe/react-stripe-js/checkout'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { t, type Locale } from './i18n'
 import { api } from './api'
 import { useCart, usePayments } from '@payloadcms/plugin-ecommerce/client/react'
@@ -96,13 +96,14 @@ function Form({ sessionID, locale }: { sessionID: string; locale: Locale }) {
 }
 
 /** The checkout page body: creates the Checkout Session for the open cart and mounts Stripe's embedded form. */
-export function CheckoutPage({ publishableKey, loggedIn, locale = 'de', loginHref = '/login', shopHref = '/shop', appearance }: { publishableKey: string; loggedIn: boolean; locale?: Locale; loginHref?: string; shopHref?: string; appearance?: CheckoutAppearance }) {
+export function CheckoutPage({ publishableKey, loggedIn, locale = 'de', loginHref = '/login', shopHref = '/shop', termsHref = '/agb', privacyHref = '/datenschutz', appearance }: { publishableKey: string; loggedIn: boolean; locale?: Locale; loginHref?: string; shopHref?: string; termsHref?: string; privacyHref?: string; appearance?: CheckoutAppearance }) {
   const L = t(locale)
   const [session, setSession] = useState<Session | null>(null)
   const [error, setError] = useState<string | null>(null)
   const { cart } = useCart()
   const { initiatePayment } = usePayments()
-  const { ready } = useCommerceSession()
+  const { ready, guest } = useCommerceSession()
+  const [starting, setStarting] = useState(false)
   const empty = ready && !cart?.items?.length
   const started = useRef(false)
   const stripe = useMemo(() => (publishableKey ? loadStripe(publishableKey) : null), [publishableKey])
@@ -119,8 +120,42 @@ export function CheckoutPage({ publishableKey, loggedIn, locale = 'de', loginHre
     })()
   }, [loggedIn, ready, cart, initiatePayment, L.checkoutFailed])
 
-  if (!loggedIn) return <p className="text-center text-neutral-600"><a className="font-medium text-primary-600 underline" href={`${loginHref}?redirect=/checkout`}>{L.login}</a></p>
+  async function startAsGuest(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    setStarting(true)
+    setError(null)
+    try {
+      const result = await initiatePayment('stripe-checkout', { additionalData: { billingAddress: {}, customerEmail: String(form.get('email') ?? ''), acceptTerms: form.get('terms') === 'on' } }) as Partial<Session>
+      if (!result.clientSecret || !result.sessionID) throw new Error(L.checkoutFailed)
+      setSession({ clientSecret: result.clientSecret, sessionID: result.sessionID })
+    } catch (e) {
+      const code = /"code"\s*:\s*"([a-z-]+)"/.exec((e as Error).message)?.[1]
+      setError(code === 'login-required-subscription' ? L.subscriptionLogin : code === 'email-required' ? L.emailInvalid : code === 'too-many-requests' ? L.tooMany : L.checkoutFailed)
+    } finally { setStarting(false) }
+  }
+
+  const loginLink = `${loginHref}?redirect=/checkout`
+  if (!loggedIn && !guest) return <p className="text-center text-neutral-600"><a className="font-medium text-primary-600 underline" href={loginLink}>{L.login}</a></p>
   if (empty) return <p className="text-center text-neutral-600">{L.cartEmpty} <a className="font-medium text-primary-600 underline" href={shopHref}>{L.shop}</a></p>
+  if (!loggedIn && ready && !session) {
+    return (
+      <form onSubmit={startAsGuest} className="mx-auto flex w-full max-w-md flex-col gap-4">
+        <label className="block text-left font-medium text-neutral-800">
+          {L.email}
+          <input name="email" type="email" required autoComplete="email" inputMode="email" className="mt-1 block w-full rounded-lg border border-neutral-300 bg-white px-4 py-3 text-base focus:border-primary-500 focus:outline-none focus:ring-3 focus:ring-primary-100" />
+          <span className="mt-1 block text-sm font-normal text-neutral-600">{L.emailHint}</span>
+        </label>
+        <label className="flex items-start gap-3 text-left text-sm text-neutral-700">
+          <input name="terms" type="checkbox" required className="mt-1 h-4 w-4 shrink-0" />
+          <span>{L.acceptBefore}<a className="underline" href={termsHref} target="_blank" rel="noreferrer">{L.terms}</a>{L.acceptBetween}<a className="underline" href={privacyHref} target="_blank" rel="noreferrer">{L.privacy}</a>{L.acceptAfter}</span>
+        </label>
+        {error && <p role="alert" className="m-0 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
+        <button type="submit" disabled={starting} className="cursor-pointer rounded-lg bg-primary-600 px-5 py-3 font-medium text-white hover:bg-primary-700 disabled:opacity-60">{starting ? '…' : L.toPayment}</button>
+        <p className="m-0 text-center text-sm text-neutral-600">{L.haveAccount} <a className="font-medium text-primary-600 underline" href={loginLink}>{L.login}</a></p>
+      </form>
+    )
+  }
   if (error) return <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>
   if (!session || !stripe) return <p className="text-center text-neutral-500">…</p>
   return (

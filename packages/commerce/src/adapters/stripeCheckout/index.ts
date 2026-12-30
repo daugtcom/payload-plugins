@@ -2,6 +2,7 @@ import type { PaymentAdapter } from '@payloadcms/plugin-ecommerce/types'
 import { addDataAndFileToRequest, createLocalReq, type Endpoint, type PayloadRequest } from 'payload'
 import type Stripe from 'stripe'
 import { calculateShippingCents, isCountryAllowed, toIso2 } from '../../shipping/calculator'
+import { findOrCreateBuyer, guestConfirmation, normalizeEmail } from '../../guest'
 import { ADAPTER_NAME, stripeOf, type StripeCheckoutConfig } from './config'
 import { buildLineItems } from './lineItems'
 import { loadItems, loadShippingSettings, toShippingLines, type LoadedItem } from './products'
@@ -42,6 +43,7 @@ export function stripeCheckoutAdapter(cfg: StripeCheckoutConfig & { shippingDefa
     },
 
     initiatePayment: async ({ data, req, transactionsSlug }) => {
+      if (!req.user && !cfg.guestCheckout) throw new Error('Login required')
       const { cart, currency, customerEmail, billingAddress, shippingAddress } = data as { cart: { id: Id; items: { product: Id | { id: Id }; quantity: number }[] }; currency: string; customerEmail?: string; billingAddress?: unknown; shippingAddress?: { country?: string } }
       const loaded = await loadItems(req, { items: cart.items, currency, productsSlug: cfg.productsSlug, shippingSizesSlug: cfg.shippingSizesSlug })
       const built = buildLineItems(loaded.map((l) => ({ product: l.product, quantity: l.quantity })), currency, cfg.defaultTaxCode)
@@ -73,7 +75,7 @@ export function stripeCheckoutAdapter(cfg: StripeCheckoutConfig & { shippingDefa
       }
 
       const customer = await ensureCustomer(req, cfg)
-      const email = (req.user as { email?: string } | null)?.email ?? customerEmail
+      const email = (req.user as { email?: string } | null)?.email ?? normalizeEmail(customerEmail)
       const session = await stripeOf(cfg).checkout.sessions.create({
         mode: built.mode,
         line_items: built.lineItems,
@@ -83,7 +85,7 @@ export function stripeCheckoutAdapter(cfg: StripeCheckoutConfig & { shippingDefa
         allow_promotion_codes: cfg.allowPromotionCodes ?? true,
         client_reference_id: String(cart.id),
         metadata: { cartID: String(cart.id) },
-        ...(customer ? { customer, customer_update: { name: 'auto', address: 'auto', ...(built.hasShipping ? { shipping: 'auto' as const } : {}) } } : { customer_email: email }),
+        ...(customer ? { customer, customer_update: { name: 'auto', address: 'auto', ...(built.hasShipping ? { shipping: 'auto' as const } : {}) } } : { customer_email: email, ...(built.mode === 'payment' ? { customer_creation: 'always' as const } : {}) }),
         ...(built.mode === 'payment' ? { invoice_creation: { enabled: true } } : { subscription_data: { metadata: { cartID: String(cart.id) } } }),
         ...shipping,
       })
@@ -118,7 +120,12 @@ export function stripeCheckoutAdapter(cfg: StripeCheckoutConfig & { shippingDefa
       if (!transaction) throw new Error('No transaction for this Checkout Session')
 
       const items = await loadItems(req, { items: (transaction.items as { product: Id; quantity: number }[]) ?? [], currency: String(transaction.currency), productsSlug: cfg.productsSlug, shippingSizesSlug: cfg.shippingSizesSlug })
-      const order = (await finalizeOrder({ orderData: buildOrderData({ session, transaction, flags: flagsOf(items) }), transactionID: transaction.id as never })) as Doc
+      // A guest checkout gets its account now, because the money has arrived (see guest.ts). Not again for one that is settled
+      // already: a repeated delivery after the buyer changed their address would otherwise open a second, empty account.
+      const buyer = transaction.customer || transaction.order ? transaction : { ...transaction, customer: await findOrCreateBuyer(req, cfg, transaction, session) }
+      // a guest order also keeps the address it was paid with
+      const orderData = { ...buildOrderData({ session, transaction: buyer, flags: flagsOf(items) }), ...(transaction.customer ? {} : { customerEmail: transaction.customerEmail }) }
+      const order = (await finalizeOrder({ orderData, transactionID: transaction.id as never })) as Doc
       // Invoices are recorded by the webhook path only: this request still holds the plugin's open transaction
       // (the order is not committed yet), and two writers racing on the unique invoice id would abort it.
       // ids are numbers or strings depending on the database adapter
@@ -135,15 +142,24 @@ export function withCheckoutCart(endpoint: Endpoint, cfg: StripeCheckoutConfig):
     ...endpoint,
     handler: async (req) => {
       await addDataAndFileToRequest(req)
-      const data = { ...req.data }
+      let data: Record<string, unknown> = { ...req.data }
+      let user: unknown = req.user ?? undefined
       if (!data.cartID) {
-        if (!req.user) return Response.json({ message: 'Login required' }, { status: 401 })
-        const transaction = typeof data.sessionID === 'string' && await findTransaction(req.payload, req, data.sessionID)
-        if (!transaction || !transaction.customer || req.user.collection !== cfg.usersSlug || String(idOf(transaction.customer)) !== String(req.user.id)) return Response.json({ message: 'Checkout session not found for this customer' }, { status: 403 })
-        if (!transaction.cart) return Response.json({ message: 'Original checkout cart is missing' }, { status: 409 })
-        data.cartID = idOf(transaction.cart)
+        const transaction = typeof data.sessionID === 'string' ? await findTransaction(req.payload, req, data.sessionID) : null
+        if (transaction && !transaction.customer && transaction.customerEmail && cfg.guestCheckout) {
+          // knowing the session id is what the buyer has; settlement still asks Stripe whether it is paid
+          const guest = await guestConfirmation(req, cfg, transaction, data.sessionID as string)
+          if (!guest) return Response.json({ message: 'Original checkout cart is missing' }, { status: 409 })
+          data = guest.data
+          user = guest.user
+        } else {
+          if (!req.user) return Response.json({ message: 'Login required' }, { status: 401 })
+          if (!transaction || !transaction.customer || req.user.collection !== cfg.usersSlug || String(idOf(transaction.customer)) !== String(req.user.id)) return Response.json({ message: 'Checkout session not found for this customer' }, { status: 403 })
+          if (!transaction.cart) return Response.json({ message: 'Original checkout cart is missing' }, { status: 409 })
+          data.cartID = idOf(transaction.cart)
+        }
       }
-      const local = await createLocalReq({ user: req.user ?? undefined, locale: req.locale ?? undefined, context: req.context, req: { data } }, req.payload)
+      const local = await createLocalReq({ user: user as never, locale: req.locale ?? undefined, context: req.context, req: { data } }, req.payload)
       return endpoint.handler(local)
     },
   }
@@ -193,12 +209,14 @@ function shippingEndpoint(cfg: StripeCheckoutConfig & { shippingDefaults?: Param
     path: '/shipping',
     method: 'post',
     handler: async (req) => {
-      if (!req.user) return fail('login-required', 401)
+      if (!req.user && !cfg.guestCheckout) return fail('login-required', 401)
       const b = ((await req.json?.().catch(() => ({}))) ?? {}) as { sessionID?: string; shippingDetails?: { address?: { country?: string } } }
       if (!b.sessionID) return fail('sessionID-required', 400)
       const transaction = await findTransaction(req.payload, req, b.sessionID)
-      // only the buyer of this checkout may reprice it
-      if (!transaction || String(idOf(transaction.customer)) !== String((req.user as { id: Id }).id)) return fail('not-found', 404)
+      // only the buyer of this checkout may reprice it; a guest checkout is known by its session id alone
+      if (!transaction) return fail('not-found', 404)
+      if (transaction.customer && !req.user) return fail('login-required', 401)
+      if (transaction.customer && String(idOf(transaction.customer)) !== String((req.user as { id: Id }).id)) return fail('not-found', 404)
       const country = toIso2(b.shippingDetails?.address?.country)
       const settings = await loadShippingSettings(req, cfg.shippingDefaults)
       if (!country || !isCountryAllowed(country, settings)) return fail(`We do not ship to ${b.shippingDetails?.address?.country ?? 'this country'}.`)
@@ -247,7 +265,8 @@ export async function handleEvent(req: PayloadRequest, cfg: StripeCheckoutConfig
     case 'checkout.session.async_payment_failed':
     case 'checkout.session.expired': {
       const t = await findTransaction(req.payload, req, (obj as Stripe.Checkout.Session).id)
-      if (t && (t.status === 'pending' || t.status === 'processing')) await req.payload.update({ collection: 'transactions' as never, id: t.id, data: { status: event.type === 'checkout.session.expired' ? 'expired' : 'failed' } as never, overrideAccess: true, req })
+      // `processing` is left alone: only a person can tell what already happened (see jobs/checkouts.ts)
+      if (t && t.status === 'pending') await req.payload.update({ collection: 'transactions' as never, id: t.id, data: { status: event.type === 'checkout.session.expired' ? 'expired' : 'failed' } as never, overrideAccess: true, req })
       return
     }
     case 'customer.subscription.updated':

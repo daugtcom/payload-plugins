@@ -41,6 +41,12 @@ export class FakeStripe {
         if (!s) throw new Error(`no session ${id}`)
         return s
       },
+      expire: async (id: string) => {
+        const s = this.sessions.get(id)
+        if (!s || s.status !== 'open') throw new Error(`session ${id} is not open`)
+        s.status = 'expired'
+        return s
+      },
       update: async (id: string, params: Record<string, any>) => {
         const s = this.sessions.get(id)
         if (!s) throw new Error(`no session ${id}`)

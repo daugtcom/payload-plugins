@@ -30,6 +30,7 @@ export async function loadItems(req: PayloadRequest, o: { items: readonly CartIt
     const doc = (await req.payload.findByID({ collection: o.productsSlug as never, id, depth: 0, overrideAccess: true, req })) as unknown as Record<string, unknown> & {
       title?: string
       commerce?: Record<string, unknown>
+      archived?: boolean
     }
     const c = doc.commerce ?? {}
     const enabled = doc[`${priceField}Enabled`]
@@ -67,6 +68,7 @@ export async function loadItems(req: PayloadRequest, o: { items: readonly CartIt
         requiresShipping: Boolean(c.requiresShipping),
         multi: Boolean(c.multi),
         externalUrl: (c.externalUrl as string | undefined) || null,
+        ...(doc.archived ? { archived: true } : {}),
         taxCode: (c.taxCode as string | undefined) || null,
       },
     })

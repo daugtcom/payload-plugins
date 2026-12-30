@@ -11,6 +11,8 @@ export interface CheckoutProduct {
   requiresShipping: boolean
   multi: boolean
   externalUrl?: string | null
+  /** No longer for sale: no new checkout. Sessions that exist already are still settled. */
+  archived?: boolean
   taxCode?: string | null
   /** Extra Stripe product metadata (set by line resolvers). */
   metadata?: Record<string, string>
@@ -39,6 +41,7 @@ export function buildLineItems(items: readonly { product: CheckoutProduct; quant
 
   let subscriptions = 0
   const lineItems = items.map(({ product, quantity }): LineItem => {
+    if (product.archived) throw new Error(`"${product.title}" is no longer available`)
     if (product.externalUrl) throw new Error(`"${product.title}" is an external product and cannot be bought here`)
     if (!(product.priceCents > 0)) throw new Error(`"${product.title}" has no price in ${currency}`)
     if (quantity > 1 && !product.multi) throw new Error(`"${product.title}" can only be bought once at a time (quantity ${quantity})`)

@@ -4,6 +4,15 @@ import type { ShippingSettings } from './shipping/calculator'
 
 export interface CommercePluginOptions {
   enabled?: boolean
+  /**
+   * Visitors can fill a cart and buy one-time products with their email address only; the account is created after payment.
+   * Default true. Subscriptions always need a signed-in member. Pass the same value to `<CommerceProvider guestCheckout>`.
+   */
+  guestCheckout?: boolean
+  /** Days a guest cart is kept after it was last used. Default 30, at least 14. Needs a job runner. */
+  guestCartTtlDays?: number
+  /** Days a checkout that never became an order is kept. Default 30, at least 14. Needs a job runner. */
+  abandonedCheckoutTtlDays?: number
   /** Auth collection of the customers. Default `users`. */
   usersSlug?: CollectionSlug
   /** Staff may manage everything (products, orders, invoices). Default: `user.roles` includes `admin`. */

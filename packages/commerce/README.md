@@ -16,6 +16,34 @@ Paid order entitlements retain their original access windows when a product or o
 
 The booking plugin extends commerce products, carts, and orders and therefore requires commerce. Its live-call integration is a separate optional bridge.
 
+## Archived products
+
+The product checkbox `archived` takes a product off sale without unpublishing it: `getProductList` leaves it out, it cannot be added to a cart (a line that is already there may be removed, not increased) and no new Checkout Session is created for it. Existing sessions are settled, and entitlements, subscriptions, orders and invoices do not read the field. A site with its own product page hides archived products there itself.
+
+## Guest checkout
+
+On by default (`guestCheckout: false` on the plugin **and** on `<CommerceProvider>` keeps the shop member only).
+
+1. A visitor adds to Payload's guest cart; the browser keeps its ID and secret.
+2. `<CheckoutPage loggedIn={false}>` asks for an email address and acceptance of the terms (`termsHref`, `privacyHref`), then starts Stripe Checkout with `customer_email` fixed to it.
+3. **After** Stripe reports the payment (browser return or webhook) the order goes to the account of that address. It is created then if new: no password, `stripeCustomerID` of this payment, `termsAcceptedAt` from the checkbox. An existing account is not changed and never linked to the payer's Stripe customer.
+4. Nobody is signed in by buying. The buyer signs in with the emailed code to see orders, invoices and content.
+
+Subscriptions need a signed-in member (they must be able to manage them). Signing in claims the guest cart, or merges it into the cart the account already has; an open, unpaid guest checkout of that cart is ended first, a submitted one keeps its cart (not merged, not deleted) until it settles. Guest checkout starts are limited to 10 per IP address in 10 minutes (in memory, per process). 
+
+**Expiry.** A guest cart behaves like a session: `carts.expiresAt` is set 30 days ahead on every change, on checkout start and (at most once a day) when the visitor's browser loads it. The daily job `commerceGuestCartCleanup` (queue `default`) deletes carts without owner and purchase that ran out. 30 days, because a visitor returning after the next payday still finds the cart, and it is safely longer than the 14 days a bank debit may take to settle; change it with `guestCartTtlDays` (minimum 14). Something has to run the queue: `jobs.autoRun` on a long-running server, or a cron calling `GET /api/payload-jobs/run`. A cart with a submitted, not yet settled checkout is kept. Schema: new column `carts.expiresAt`; a project whose first scheduled task this is also gets Payload's `payload-jobs-stats` global and `payload-jobs.meta`.
+
+## Cleanup of abandoned checkouts
+
+With Stripe configured, the daily job `commerceCheckoutCleanup` (queue `default`) deletes transactions that never became an order, 30 days after their last change (`abandonedCheckoutTtlDays`, minimum 14). It covers guests and members.
+
+| Status | Cleanup |
+| --- | --- |
+| `failed`, `cancelled`, `expired` | deleted |
+| `pending` | deleted only if Stripe reports the session as `expired`; kept if it is `complete` or `open`, unknown to Stripe, or without a session ID |
+| `processing` | never deleted or changed, at any age (the ecommerce plugin does not reset it on purpose; investigate by hand). Its cart is kept too |
+| `succeeded`, `refunded`, or linked to an order | kept |
+
 ## UI (`@daugtcom/payload-commerce/ui`)
 
 Optional React components for a Next.js site. They render page bodies only: the layout, headings and design of the page are the site's.
@@ -42,7 +70,7 @@ A site composes them: the checkout route renders `<CheckoutPage publishableKey={
 
 `OrdersView` reads orders and invoices with the member's own rights (`overrideAccess: false`), and entitlements only for that member's fetched orders. Each order card has status, total and a `<details>` with addresses (`shippingAddress`, `billingAddress`), items, what a paid order unlocked (entitlement target and `validityStart`/`validityEnd`) and invoices. Invoices with a `stripeInvoiceID` link to Stripe's `hosted_invoice_url` (3 s timeout); without Stripe, on error or for uploaded legacy invoices the link is `/api/commerce/invoices/<id>/pdf`.
 
-Wrap the site layout in `<CommerceProvider userID={user?.id ?? null}>`. The shared provider configures EUR, populated product metadata and the `stripe-checkout` payment descriptor. Payload's `useCart` owns all cart reads and mutations; remove buttons use cart row IDs. Guest buying stays disabled in the UI and on the server.
+Wrap the site layout in `<CommerceProvider userID={user?.id ?? null}>`. The shared provider configures EUR, populated product metadata and the `stripe-checkout` payment descriptor. Payload's `useCart` owns all cart reads and mutations; remove buttons use cart row IDs. 
 
 The provider restores the member's latest unpurchased cart through the customer `cart` join. It disables browser cart-ID persistence so a reload cannot restore another user's cart or a purchased cart. Changing `userID` replaces the provider. Passwordless login navigates to a fresh page, which restores the authenticated cart; logout controls call `useCommerceSession().logout()` before navigating. Window focus restores the server's active cart, including purchases completed in another tab. After confirmation, `restore()` discards provider references and restores the current active cart without editing the order's purchased cart.
 

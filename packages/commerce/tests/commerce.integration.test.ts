@@ -1,3 +1,4 @@
+import { getProductList } from '../src/storefront'
 import { commerceAccessBridge } from '@daugtcom/payload-commerce/access'
 import { payloadAccess, createSeries, getAccess } from '@daugtcom/payload-access'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -203,8 +204,7 @@ describe('payloadCommerce on a real Payload + Postgres (with payload-access)', (
     expect(restored.cart.docs).toEqual([latest.id])
   })
 
-  it('rejects guest cart creation and external products through native cart operations', async () => {
-    await expect(b.payload.create({ collection: 'carts', data: { currency: 'EUR' } as never, overrideAccess: false })).rejects.toThrow()
+  it('rejects external products through native cart operations', async () => {
     const external = await b.payload.create({ collection: 'products', data: { title: 'External', priceInEURENABLED: true, priceInEUR: 100, inventory: 5, _status: 'published', commerce: { externalUrl: 'https://example.com/shop' } } as never })
     const user = await b.payload.findByID({ collection: 'users', id: userId })
     const req = await createLocalReq({ user: { ...user, collection: 'users' } }, b.payload)
@@ -212,11 +212,36 @@ describe('payloadCommerce on a real Payload + Postgres (with payload-access)', (
     await expect(addItem({ payload: b.payload, req, cartsSlug: 'carts', cartID: cart.id, item: { product: external.id } })).rejects.toThrow(/external/i)
   })
 
+  it('an archived product leaves the shop and cannot be added, but stays in carts and keeps access', async () => {
+    const p = b.payload
+    const product = (await p.create({ collection: 'products', data: { title: 'Old offer', priceInEURENABLED: true, priceInEUR: 100, inventory: 5, _status: 'published', commerce: { accessItems: [{ target: { relationTo: 'lessons', value: postId }, mode: 'permanent' }] } } as never })) as any
+    const bought = await order({ items: [{ product: product.id, quantity: 1 }], paymentStatus: 'paid' })
+    const user = await p.findByID({ collection: 'users', id: userId })
+    const req = await createLocalReq({ user: { ...user, collection: 'users' } }, p)
+    const cart = await p.create({ collection: 'carts', data: { customer: userId, currency: 'EUR', items: [{ product: product.id, quantity: 1 }] } as never }) as any
+    const empty = await p.create({ collection: 'carts', data: { customer: userId, currency: 'EUR' } as never })
+    // rows from before the field existed have no value: they stay on sale
+    expect((await getProductList(p)).docs.map((d) => d.id)).toContain(product.id)
+
+    await p.update({ collection: 'products', id: product.id, data: { archived: true } as never })
+
+    expect((await getProductList(p)).docs.map((d) => d.id)).not.toContain(product.id)
+    await expect(addItem({ payload: p, req, cartsSlug: 'carts', cartID: empty.id, item: { product: product.id } })).rejects.toThrow(/no longer available/i)
+    await expect(addItem({ payload: p, req, cartsSlug: 'carts', cartID: cart.id, item: { product: product.id } })).rejects.toThrow(/no longer available/i)
+    const removed = await removeItem({ payload: p, req, cartsSlug: 'carts', cartID: cart.id, itemID: cart.items[0].id })
+    expect((removed.cart as any).items).toEqual([])
+    await p.update({ collection: 'orders', id: bought.id, data: { status: 'completed' } as never, overrideAccess: true })
+    expect(await entitlementsOf(bought.id)).toHaveLength(1)
+  })
+
   it('native cart routes assign the logged-in owner and refuse another customer', async () => {
     const customer = await b.payload.create({ collection: 'users', data: { email: 'owner@example.com', password: 'owner-password' } as never })
     const { token } = await b.payload.login({ collection: 'users', data: { email: 'owner@example.com', password: 'owner-password' } })
     const call = (path: string, body: unknown, authenticated = true) => handleEndpoints({ config: b.payload.config, payloadInstanceCacheKey: b.dbName, request: new Request(`http://localhost/api${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...(authenticated ? { Authorization: `JWT ${token}` } : {}) }, body: JSON.stringify(body) }) })
-    expect((await call('/carts', { currency: 'EUR' }, false)).status).toBe(403)
+    // visitors may have a cart (guest checkout), never one that belongs to an account
+    const anonymous = await call('/carts', { customer: userId, currency: 'EUR' }, false)
+    expect(anonymous.status).toBe(201)
+    expect((await anonymous.json()).doc.customer ?? null).toBeNull()
     const created = await call('/carts', { customer: userId, currency: 'EUR', items: [{ product: productIds.postForever, quantity: 3 }] })
     expect(created.status).toBe(201)
     const cart = (await created.json()).doc

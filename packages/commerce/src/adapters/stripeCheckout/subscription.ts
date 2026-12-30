@@ -24,9 +24,8 @@ export const subscriptionEnd = (s: Pick<Stripe.Subscription, 'ended_at' | 'cance
 
 /** Limited subscriptions end after N payments: paid date + interval × iterations. */
 export function limitedSubscriptionEnd(o: { paidAt: Date; intervalCount: number; intervalUnit: DurationUnit; iterations: number }): Date {
-  let end = o.paidAt
-  for (let i = 0; i < o.iterations; i++) end = addUnits(end, o.intervalCount, o.intervalUnit)
-  return end
+  // add all periods at once from the paid date, so short months (e.g. February) do not move the billing day
+  return addUnits(o.paidAt, o.intervalCount * o.iterations, o.intervalUnit)
 }
 
 /** customer.subscription.updated | deleted */

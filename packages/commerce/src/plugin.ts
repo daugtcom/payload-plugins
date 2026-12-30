@@ -9,6 +9,9 @@ import { baseProductFields, productFields } from './fields/productFields'
 import { commerceSettings } from './globals/commerceSettings'
 import { stripeCheckoutAdapter, withCheckoutCart } from './adapters/stripeCheckout'
 import type { StripeCheckoutConfig } from './adapters/stripeCheckout/config'
+import { checkoutCleanupTask, checkoutTtlDays } from './jobs/checkouts'
+import { guestCartCleanupTask, guestCartExpiry, guestCartTtlDays, renewGuestCart } from './jobs/guestCarts'
+import { inProcessing, releaseCart, withGuestInitiate, withGuestMerge } from './guest'
 import { billingEndpoints } from './endpoints/billing'
 import { exportEndpoint, exportTask, invoiceExports } from './invoices/plugin'
 import { applyCartRules, type ProductRule } from './cart/rules'
@@ -24,6 +27,8 @@ const defaultIsStaff = (user: unknown): boolean => {
 }
 
 const relationId = (value: unknown): string => String(value && typeof value === 'object' ? (value as { id?: unknown }).id ?? '' : value ?? '')
+const quantityOf = (items: unknown, product: unknown): number =>
+  (Array.isArray(items) ? items : []).reduce((sum: number, item) => (relationId(item?.product) === relationId(product) ? sum + Number(item?.quantity ?? 1) : sum), 0)
 const purchasedProducts = (value: unknown): string => JSON.stringify(
   (Array.isArray(value) ? value : []).map((item) => relationId(item?.product)).filter(Boolean).sort(),
 )
@@ -59,6 +64,8 @@ export const payloadCommerce =
     const accessTargets = o.accessTargets ?? []
     const entitlementsSlug = o.entitlementsSlug ?? 'entitlements'
     const currency = o.currency ?? { code: 'EUR', label: 'Euro', symbol: '€', decimals: 2 }
+    const guestCheckout = o.guestCheckout !== false
+    const cartTtl = guestCartTtlDays(o.guestCartTtlDays)
     const bridge: BridgeConfig = { productsSlug: 'products', usersSlug, entitlementsSlug }
 
     if (accessTargets.length && !o.accessBridge) throw new Error('payloadCommerce: accessTargets requires the optional commerceAccessBridge.')
@@ -142,7 +149,7 @@ export const payloadCommerce =
       return o.productsCollectionOverride ? o.productsCollectionOverride(extended) : extended
     }
 
-    const stripeCfg: StripeCheckoutConfig | undefined = o.stripe && { ...o.stripe, usersSlug, productsSlug: 'products', ordersSlug: 'orders', cartsSlug: 'carts', invoicesSlug: INVOICES_SLUG, shippingSizesSlug: SHIPPING_SIZES_SLUG, entitlementsSlug, grantsAccess: accessTargets.length > 0, accessBridge: o.accessBridge }
+    const stripeCfg: StripeCheckoutConfig | undefined = o.stripe && { ...o.stripe, usersSlug, productsSlug: 'products', ordersSlug: 'orders', cartsSlug: 'carts', invoicesSlug: INVOICES_SLUG, shippingSizesSlug: SHIPPING_SIZES_SLUG, entitlementsSlug, guestCheckout, guestCartTtlDays: cartTtl, grantsAccess: accessTargets.length > 0, accessBridge: o.accessBridge }
 
     const configured = await ecommercePlugin({
       access: accessConfig(isStaff),
@@ -150,26 +157,71 @@ export const payloadCommerce =
       currencies: { defaultCurrency: currency.code, supportedCurrencies: [{ code: currency.code, decimals: currency.decimals ?? 2, label: currency.label ?? currency.code, symbol: currency.symbol ?? currency.code }] },
       products: { productsCollectionOverride: ({ defaultCollection }) => withProductsHook(defaultCollection) },
       carts: {
-        allowGuestCarts: false,
+        allowGuestCarts: guestCheckout,
         cartsCollectionOverride: ({ defaultCollection }) => ({
           ...defaultCollection,
-          fields: withCartItemMeta(defaultCollection.fields),
+          fields: [
+            ...withCartItemMeta(defaultCollection.fields),
+            ...(guestCheckout ? [{ name: 'expiresAt', type: 'date' as const, index: true, access: { create: () => false, update: () => false }, admin: { position: 'sidebar' as const, readOnly: true } }] : []),
+          ],
           hooks: {
             ...defaultCollection.hooks,
+            // A guest who started paying must still have this cart when Stripe reports back.
+            beforeDelete: [
+              ...(defaultCollection.hooks?.beforeDelete ?? []),
+              async ({ id, req }) => {
+                if (!o.stripe || isStaff(req.user)) return
+                // deleting would empty the link of a transaction nobody may touch, also for code and member-only shops
+                if (await inProcessing(req, id)) throw new APIError('This cart belongs to a checkout that is being processed', 409)
+                const remote = req.payloadAPI === 'REST' || req.payloadAPI === 'GraphQL'
+                if (!guestCheckout || (!req.user && !remote)) return
+                if (!(await releaseCart(req, stripeCfg!, id))) throw new APIError('This cart has a checkout in progress', 409)
+              },
+            ],
+            afterRead: [
+              ...(defaultCollection.hooks?.afterRead ?? []),
+              // a visitor coming back to the shop keeps the cart, also without changing it
+              async ({ doc, req, findMany }) => {
+                if (guestCheckout && !findMany && !req.user && req.payloadAPI === 'REST' && req.method === 'GET' && !doc.customer && !doc.purchasedAt) {
+                  // never let the renewal fail the read: the storefront would drop the cart
+                  await renewGuestCart(req.payload, 'carts', doc, cartTtl).catch((err) => req.payload.logger.warn({ err, msg: 'Could not renew a guest cart' }))
+                }
+                return doc
+              },
+            ],
             beforeChange: [
               async ({ data, req, operation, originalDoc }) => {
+                const remote = req.payloadAPI === 'REST' || req.payloadAPI === 'GraphQL'
+                const owner = originalDoc?.customer && typeof originalDoc.customer === 'object' ? originalDoc.customer.id : originalDoc?.customer
                 // Native cart creation must bind ownership to the authenticated buyer.
                 if (req.user && !isStaff(req.user)) {
-                  if (operation === 'create') data.customer = req.user.id
-                  else if (originalDoc) data.customer = originalDoc.customer && typeof originalDoc.customer === 'object' ? originalDoc.customer.id : originalDoc.customer
+                  if (operation === 'create') {
+                    data.customer = req.user.id
+                    data.secret = null // a member's cart is opened by its owner only
+                  } else if (originalDoc) {
+                    // knowing the secret of a member's cart gives no right to change it
+                    if (owner && String(owner) !== String(req.user.id)) throw new APIError('This cart belongs to someone else', 403)
+                    data.customer = owner ?? req.user.id // a guest cart is claimed by whoever signs in holding its secret
+                    if (!owner) data.secret = null
+                  }
                 }
+                // A visitor can neither hand a cart to an account (it would show up as that member's cart) nor mark it bought.
+                if (!req.user && remote) {
+                  data.customer = owner ?? null
+                  data.purchasedAt = originalDoc?.purchasedAt ?? null
+                }
+                // a guest cart lives as long as it is used (see jobs/guestCarts.ts)
+                if (guestCheckout) data.expiresAt = (data.customer !== undefined ? data.customer : owner) ? null : guestCartExpiry(cartTtl)
                 if (!Array.isArray(data?.items) || data.items.length === 0) return data
                 const rules = new Map<string, ProductRule>()
                 for (const item of data.items as { product: string | number | { id: string | number } }[]) {
                   const id = typeof item.product === 'object' ? item.product.id : item.product
                   if (rules.has(String(id))) continue
-                  const p = (await req.payload.findByID({ collection: 'products' as never, id, depth: 0, overrideAccess: true, req }).catch(() => null)) as { commerce?: { billingType?: string; multi?: boolean; externalUrl?: string } } | null
+                  const p = (await req.payload.findByID({ collection: 'products' as never, id, depth: 0, overrideAccess: true, req }).catch(() => null)) as { archived?: boolean; _status?: string; commerce?: { billingType?: string; multi?: boolean; externalUrl?: string } } | null
+                  if (!req.user && remote && p?._status === 'draft') throw new APIError('This product is not available', 400)
                   if (p?.commerce?.externalUrl) throw new APIError('External products cannot be added to the cart', 400)
+                  // a line that was in the cart before may stay (so the buyer can still edit the cart), but not grow
+                  if (p?.archived && quantityOf(data.items, id) > quantityOf(originalDoc?.items, id)) throw new APIError('This product is no longer available', 400)
                   rules.set(String(id), { recurring: p?.commerce?.billingType === 'recurring', multi: Boolean(p?.commerce?.multi) })
                 }
                 const lines = data.items.map((i: { product: string | number | { id: string | number } }) => ({ ...i, product: typeof i.product === 'object' ? i.product.id : i.product }))
@@ -189,17 +241,25 @@ export const payloadCommerce =
       },
     })(withCommerce)
 
-    if (!stripeCfg) return configured
-    configured.endpoints = configured.endpoints?.map((endpoint) =>
-      endpoint.method === 'post' && endpoint.path === '/payments/stripe-checkout/confirm-order' ? withCheckoutCart(endpoint, stripeCfg) : endpoint,
-    )
+    // without Stripe there is no checkout, but visitors still fill carts
+    if (!stripeCfg) return guestCheckout ? { ...configured, jobs: { ...configured.jobs, tasks: [...(configured.jobs?.tasks ?? []), guestCartCleanupTask('carts', cartTtl)] } } : configured
+    if (guestCheckout && o.stripe) {
+      for (const collection of configured.collections ?? []) {
+        if (collection.slug === 'carts' && Array.isArray(collection.endpoints)) collection.endpoints = collection.endpoints.map((e) => (e.path === '/:id/merge' ? withGuestMerge(e, stripeCfg!) : e))
+      }
+    }
+    configured.endpoints = configured.endpoints?.map((endpoint) => {
+      if (endpoint.method === 'post' && endpoint.path === '/payments/stripe-checkout/confirm-order') return withCheckoutCart(endpoint, stripeCfg)
+      if (endpoint.method === 'post' && endpoint.path === '/payments/stripe-checkout/initiate') return withGuestInitiate(endpoint, stripeCfg)
+      return endpoint
+    })
     return {
       ...configured,
       // server-side only: lets the UI server components (OrdersView) ask Stripe for hosted invoice links
       custom: { ...configured.custom, payloadCommerce: { stripe: stripeCfg } },
       collections: [...(configured.collections ?? []), invoiceExports({ usersSlug, isStaff, dir: o.invoiceExportsDir ?? './invoice-exports' })],
       endpoints: [...(configured.endpoints ?? []), ...billingEndpoints(stripeCfg, { isStaff, invoiceFileUrl: o.invoiceFileUrl }), exportEndpoint(stripeCfg, isStaff)],
-      jobs: { ...configured.jobs, tasks: [...(configured.jobs?.tasks ?? []), exportTask({ cfg: stripeCfg, invoiceFileUrl: o.invoiceFileUrl, serverURL: incoming.serverURL })] },
+      jobs: { ...configured.jobs, tasks: [...(configured.jobs?.tasks ?? []), exportTask({ cfg: stripeCfg, invoiceFileUrl: o.invoiceFileUrl, serverURL: incoming.serverURL }), ...(o.stripe ? [checkoutCleanupTask(stripeCfg, checkoutTtlDays(o.abandonedCheckoutTtlDays))] : []), ...(guestCheckout ? [guestCartCleanupTask('carts', cartTtl, o.stripe ? (req, id) => releaseCart(req, stripeCfg!, id) : undefined)] : [])] },
     }
   }
 

@@ -28,6 +28,10 @@ describe('buildLineItems', () => {
     ])
   })
 
+  it('refuses an archived product', () => {
+    expect(() => buildLineItems([{ product: product({ archived: true }), quantity: 1 }], 'EUR')).toThrow(/no longer available/)
+  })
+
   it('subscription mode with the recurrence on the price', () => {
     const r = buildLineItems([{ product: product({ billingType: 'recurring', intervalCount: 3, intervalUnit: 'month' }), quantity: 1 }], 'EUR')
     expect(r.mode).toBe('subscription')

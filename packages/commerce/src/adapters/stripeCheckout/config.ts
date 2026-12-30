@@ -10,6 +10,9 @@ export interface StripeCheckoutConfig extends StripeCheckoutOptions {
   cartsSlug: string
   invoicesSlug: string
   shippingSizesSlug: string
+  /** May visitors check out without an account? See `guest.ts`. */
+  guestCheckout?: boolean
+  guestCartTtlDays?: number
   entitlementsSlug: string
   /** Do products grant access? Then subscription events adjust entitlements. */
   grantsAccess: boolean

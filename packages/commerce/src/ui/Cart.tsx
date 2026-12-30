@@ -48,7 +48,8 @@ export function CartButton({ loggedIn, locale = 'de', className, children, login
   const opener = useRef<HTMLButtonElement>(null)
   const [open, setOpen] = useState(false)
   const { cart, removeItem, isLoading } = useCart()
-  const { ready } = useCommerceSession()
+  const { ready, guest } = useCommerceSession()
+  const shopper = loggedIn || guest
   const mutation = useCartMutation()
   const lines = (cart?.items ?? []).flatMap((item) => typeof item.product === 'object' && item.product ? [{ id: item.id!, product: item.product as unknown as Product, quantity: item.quantity }] : [])
   const [busy, setBusy] = useState(false)
@@ -67,7 +68,7 @@ export function CartButton({ loggedIn, locale = 'de', className, children, login
     return () => { document.body.style.overflow = previous; opener.current?.focus() }
   }, [open])
 
-  const count = loggedIn && ready ? lines.reduce((n, l) => n + l.quantity, 0) : 0
+  const count = shopper && ready ? lines.reduce((n, l) => n + l.quantity, 0) : 0
 
   function checkout() {
     setBusy(true)
@@ -86,7 +87,7 @@ export function CartButton({ loggedIn, locale = 'de', className, children, login
           <aside className="relative flex h-full w-full max-w-md flex-col bg-white px-5 py-6 font-sans shadow-2xl sm:px-8 sm:py-8">
             <div className="flex items-center justify-between gap-4 border-b border-neutral-200 pb-5"><h2 className="text-xl font-semibold text-neutral-900">{L.cart}</h2><button type="button" autoFocus className="flex h-11 w-11 shrink-0 items-center justify-center rounded-md text-2xl leading-none text-neutral-500 hover:bg-neutral-100 focus-visible:outline-2 focus-visible:outline-primary-600" onClick={() => setOpen(false)} aria-label={locale === 'de' ? 'Schließen' : 'Close'}>×</button></div>
             {mutation.failed && <p role="alert" className="mt-3 text-sm text-red-700">{L.cartFailed}</p>}
-            {!loggedIn ? (
+            {!shopper ? (
               <p className="mt-6 text-neutral-600"><a className="inline-flex min-h-11 items-center justify-center rounded-lg bg-primary-600 px-5 py-3 font-medium text-white hover:bg-primary-700" href={`${loginHref}?redirect=${encodeURIComponent(pathname)}`}>{L.login}</a></p>
             ) : !ready ? (
               <p className="mt-6 text-neutral-600">…</p>
@@ -115,16 +116,16 @@ export function CartButton({ loggedIn, locale = 'de', className, children, login
   )
 }
 
-/** "Add to cart" (or the external link, or the login detour). */
+/** "Add to cart" (or the external link; without guest checkout, the login detour). */
 export function AddToCartButton({ productID, loggedIn, external, locale = 'de', className, label, loginHref = '/login' }: { productID: number | string; loggedIn: boolean; external?: string | null; locale?: Locale; className?: string; label?: string; loginHref?: string }) {
   const L = t(locale)
   const { addItem, isLoading } = useCart()
-  const { ready } = useCommerceSession()
+  const { ready, guest } = useCommerceSession()
   const mutation = useCartMutation()
   const pathname = usePathname() || '/shop'
   const cls = className ?? 'inline-flex items-center justify-center rounded-lg bg-primary-600 px-5 py-2.5 font-medium text-white hover:bg-primary-700 disabled:opacity-60'
   if (external) return <a className={cls} href={external} target="_blank" rel="noreferrer">{label ?? L.moreInfo}</a>
-  if (!loggedIn) return <a className={cls} href={`${loginHref}?redirect=${encodeURIComponent(pathname)}`}>{label ?? L.addToCart}</a>
+  if (!loggedIn && !guest) return <a className={cls} href={`${loginHref}?redirect=${encodeURIComponent(pathname)}`}>{label ?? L.addToCart}</a>
   return (
     <>
       <button type="button" disabled={mutation.pending || isLoading || !ready} className={cls} onClick={() => mutation.run(() => addItem({ product: productID as DefaultDocumentIDType }, 1), notifyCart)}>

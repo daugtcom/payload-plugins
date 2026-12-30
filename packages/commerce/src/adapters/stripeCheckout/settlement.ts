@@ -1,5 +1,6 @@
 import { createLocalReq, type Payload, type PayloadRequest } from 'payload'
 import type Stripe from 'stripe'
+import { guestConfirmation } from '../../guest'
 import { ADAPTER_NAME, stripeOf, type StripeCheckoutConfig } from './config'
 
 type Id = string | number
@@ -77,12 +78,21 @@ async function settledOrder(req: PayloadRequest, transaction: Doc, cfg: StripeCh
 export async function confirmWebhookTransaction(req: PayloadRequest, cfg: StripeCheckoutConfig, transaction: Doc, sessionID: string): Promise<Doc> {
   const existing = await settledOrder(req, transaction, cfg)
   if (existing) return existing
-  if (!transaction.cart || !transaction.customer) throw new Error('Pending Checkout transaction requires its original cart and customer')
-  const customer = await req.payload.findByID({ collection: cfg.usersSlug as never, id: idOf(transaction.customer), depth: 0, overrideAccess: true, req }) as unknown as Doc
+  const isGuest = !transaction.customer && Boolean(transaction.customerEmail)
+  if (!transaction.cart || (!transaction.customer && !isGuest)) throw new Error('Pending Checkout transaction requires its original cart and customer')
   const handler = req.payload.config.endpoints.find((endpoint) => endpoint.method === 'post' && endpoint.path === `/payments/${ADAPTER_NAME}/confirm-order`)?.handler
   if (!handler) throw new Error('Checkout confirmation endpoint is not configured')
+  let call: { user?: unknown; data: Record<string, unknown> }
+  if (isGuest) {
+    const guest = await guestConfirmation(req, cfg, transaction, sessionID)
+    if (!guest) throw new Error('Pending Checkout transaction requires its original cart and customer')
+    call = guest
+  } else {
+    const customer = await req.payload.findByID({ collection: cfg.usersSlug as never, id: idOf(transaction.customer), depth: 0, overrideAccess: true, req }) as unknown as Doc
+    call = { user: { ...customer, collection: cfg.usersSlug }, data: { cartID: idOf(transaction.cart), sessionID } }
+  }
   // Keep the consumed signed body, webhook transaction and caller identity out of confirmation.
-  const local = await createLocalReq({ user: { ...customer, collection: cfg.usersSlug } as never, req: { data: { cartID: idOf(transaction.cart), sessionID } } }, req.payload)
+  const local = await createLocalReq({ user: call.user as never, req: { data: call.data } }, req.payload)
   const response = await handler(local)
   if (!response.ok) throw new Error(`Checkout confirmation failed (${response.status})`)
   const result = await response.json() as { orderID?: Id; transactionID?: Id }
